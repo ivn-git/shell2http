@@ -1,0 +1,134 @@
+name: Build and publish shell2http for Keenetic MT7621
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      go_version:
+        description: Go toolchain patch version (KN-1810 field reports favor 1.23; newer versions require device testing)
+        type: choice
+        required: true
+        default: "1.23.12"
+        options:
+          - "1.23.12"
+          - "1.24.13"
+          - "1.25.14"
+      shell2http_version:
+        description: Upstream msoap/shell2http tag to build
+        type: string
+        required: true
+        default: "v1.18.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPX_VERSION: "4.2.4"
+  UPX_SHA256: "75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193"
+
+jobs:
+  build:
+    name: Build linux/mipsle softfloat
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Select build parameters
+        id: params
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_GO: ${{ inputs.go_version }}
+          INPUT_SRC: ${{ inputs.shell2http_version }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "go=${INPUT_GO}" >> "$GITHUB_OUTPUT"
+            echo "src=${INPUT_SRC}" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=1.23.12" >> "$GITHUB_OUTPUT"
+            echo "src=v1.18.0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.params.outputs.go }}
+          cache: false
+
+      - name: Install QEMU user emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes qemu-user
+
+      - name: Checkout shell2http source
+        uses: actions/checkout@v4
+        with:
+          repository: msoap/shell2http
+          ref: ${{ steps.params.outputs.src }}
+          path: shell2http
+          fetch-depth: 1
+
+      - name: Build, strip, compress, and smoke-test
+        working-directory: shell2http
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ steps.params.outputs.src }}
+          GO_TOOLCHAIN: ${{ steps.params.outputs.go }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error \
+            "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" \
+            --output /tmp/upx.tar.xz
+          echo "${UPX_SHA256}  /tmp/upx.tar.xz" | sha256sum --check --strict
+          tar -xJf /tmp/upx.tar.xz -C /tmp
+          UPX="/tmp/upx-${UPX_VERSION}-amd64_linux/upx"
+          "$UPX" --version
+
+          mkdir -p ../dist
+          export CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat
+          go build -trimpath -buildvcs=false \
+            -ldflags "-s -w -buildid= -X main.version=${BUILD_VERSION}" \
+            -o ../dist/shell2http-linux-mipsle-softfloat .
+          file ../dist/shell2http-linux-mipsle-softfloat
+          "$UPX" --best --lzma ../dist/shell2http-linux-mipsle-softfloat
+          "$UPX" --test ../dist/shell2http-linux-mipsle-softfloat
+
+          # Run through QEMU user-mode to catch wrong-endian/ISA/runtime startup failures.
+          qemu-mipsel ../dist/shell2http-linux-mipsle-softfloat -version | grep -F "$BUILD_VERSION"
+          qemu-mipsel ../dist/shell2http-linux-mipsle-softfloat -h >/dev/null
+
+          cat > ../dist/BUILD-INFO.txt <<EOF
+          Project: msoap/shell2http
+          Source tag: ${BUILD_VERSION}
+          Go: ${GO_TOOLCHAIN}
+          Target: linux/mipsle, MIPS32, softfloat (MT7621 / Keenetic KN-1810)
+          Build: CGO_ENABLED=0, -trimpath, -ldflags='-s -w -buildid='
+          Compression: UPX ${UPX_VERSION} (--best --lzma)
+          Smoke test: qemu-mipsel -version and -h passed
+          Note: QEMU smoke test is not a substitute for testing on KeeneticOS 4.9-ndm-5 hardware.
+          EOF
+          (cd ../dist && sha256sum shell2http-linux-mipsle-softfloat > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: shell2http ${{ steps.params.outputs.release }} for Keenetic MT7621
+          generate_release_notes: true
+          files: |
+            dist/shell2http-linux-mipsle-softfloat
+            dist/SHA256SUMS
+            dist/BUILD-INFO.txt
+
+      - name: Upload workflow artifact (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell2http-mipsel-go${{ steps.params.outputs.go }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
